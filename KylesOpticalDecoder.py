@@ -73,12 +73,24 @@ def parse_args():
         help="Pixel coordinates to crop the soundtrack region: top bottom left right",
     )
     parser.add_argument(
-        "--fps", type=float, default=24.0,
-        help="Frame rate of the film",
+        "--fps", type=float, default=None,
+        help="Frame rate of the film (default: the video's own frame rate, or 24 for image sequences)",
     )
     parser.add_argument(
         "--sample-rate", type=int, default=48000,
         help="Output WAV sample rate in Hz",
+    )
+    parser.add_argument(
+        "--bit-depth", choices=_BIT_DEPTHS, default="int16",
+        help="Output WAV sample format",
+    )
+    parser.add_argument(
+        "--start-frame", type=int, default=0,
+        help="First picture frame to process",
+    )
+    parser.add_argument(
+        "--end-frame", type=int, default=None,
+        help="Last picture frame to process, inclusive (default: the last frame)",
     )
     parser.add_argument(
         "--negative", action="store_true",
@@ -146,6 +158,20 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--stereo", action="store_true",
+        help=(
+            "Extract a stereo (2-channel) track: the cropped soundtrack is split "
+            "down the middle, inner half = left channel, outer half = right"
+        ),
+    )
+    parser.add_argument(
+        "--channel-order", choices=["LR", "RL"], default="LR",
+        help=(
+            "Stereo only: LR keeps the inner half as the left channel; RL swaps "
+            "the channels, for scans whose track runs right-to-left"
+        ),
+    )
+    parser.add_argument(
         "--rotate", type=int, default=0, choices=[0, 90, 180, 270],
         help="Rotate cropped image by this many degrees clockwise before extraction",
     )
@@ -169,6 +195,31 @@ def parse_args():
             "binary threshold masking) instead of the default Average Pixel Value mode "
             "(SVA integration: sum raw channel transmittance). Useful when the default "
             "mode struggles with anti-aliased images."
+        ),
+    )
+    parser.add_argument(
+        "--no-flat-field", dest="flat_field", action="store_false", default=True,
+        help=(
+            "Disable fixed-pattern (flat-field) removal. By default the per-row "
+            "brightness pattern shared by every frame (uneven scan illumination) "
+            "is subtracted before stitching, since it otherwise causes a pop at "
+            "every frame join."
+        ),
+    )
+    parser.add_argument(
+        "--keep-tail-audio", action="store_true",
+        help=(
+            "Extend the WAV --audio-offset frames past the last picture frame to keep "
+            "the real soundtrack printed there (it has no matching picture). By default "
+            "the WAV is exactly as long as the picture range."
+        ),
+    )
+    parser.add_argument(
+        "--measure-pitch", action="store_true",
+        help=(
+            "Measure the frame pitch (how far the film moves between frames, in "
+            "rows) for the given crop, report whether the track height and "
+            "--reverse setting give seamless frame joins, and exit without extracting"
         ),
     )
     return parser.parse_args()
@@ -441,6 +492,254 @@ def build_locked_offsets(frame_audio_list, locked_offset):
         prev, curr = frame_audio_list[i - 1], frame_audio_list[i]
         offsets.append(max(0, min(locked_offset, len(prev) // 2, len(curr) // 2)))
     return offsets
+
+
+# Below this many usable frames, a per-row average across frames still
+# contains a meaningful share of the actual audio waveform rather than just
+# the scan's fixed illumination pattern, so subtracting it would eat real
+# signal. remove_fixed_pattern() is a no-op below this.
+FLAT_FIELD_MIN_FRAMES = 24
+
+
+def remove_fixed_pattern(frame_audio_list, exclude=(), min_frames=FLAT_FIELD_MIN_FRAMES):
+    """Subtract the scan's fixed per-row brightness pattern from every frame,
+    in place. Returns True if the correction was applied.
+
+    Uneven illumination / lens falloff in a registered scan puts the same
+    brightness ramp at the same rows of every frame (e.g. the track getting
+    darker toward the top of the gate). Within a frame that's just a slow
+    ramp, but at every frame join the end of one ramp butts up against the
+    start of the next, producing a step 24 times a second -- an audible pop
+    or buzz with harmonics well above the high-pass cutoff, which no overlap
+    setting can remove. It also biases the overlap search, since the same
+    film content reads brighter at the bottom of one frame than at the top
+    of the next.
+
+    Audio content averages out across many frames while the fixed pattern
+    doesn't, so the per-row mean over all frames *is* the pattern. That mean
+    (minus its own average, so the overall level is preserved) is subtracted
+    from each frame. Frames listed in *exclude* (e.g. silence backfilled for
+    missing frames) don't contribute to the estimate and aren't modified, nor
+    are frames whose length differs from the first usable one. Accumulated as
+    a running sum so long reels don't need a full (frames x rows) array.
+    """
+    excluded = set(exclude)
+    usable = [i for i, f in enumerate(frame_audio_list) if i not in excluded and f is not None]
+    if len(usable) < min_frames:
+        return False
+    n_rows = len(frame_audio_list[usable[0]])
+    usable = [i for i in usable if len(frame_audio_list[i]) == n_rows]
+    if len(usable) < min_frames:
+        return False
+
+    total = np.zeros(n_rows, dtype=np.float64)
+    for i in usable:
+        total += frame_audio_list[i]
+    profile = total / len(usable)
+    profile -= profile.mean()
+    for i in usable:
+        frame_audio_list[i] = frame_audio_list[i] - profile
+    return True
+
+
+def _pitch_strip(img, top, bottom, left, right, rotate, soundtrack_color):
+    """The soundtrack strip extended to the frame's full extent along the
+    time axis (rows after *rotate*), as float vertical-gradient data.
+
+    The crop's across-track bounds are kept; its along-track bounds are
+    dropped so content that has moved outside the crop between frames is
+    still visible to the pitch search. The vertical gradient cancels the
+    scan's fixed illumination ramp, which would otherwise dominate the
+    correlation at shift 0."""
+    if rotate in (90, 270):
+        strip = img[top:bottom, :]
+    else:
+        strip = img[:, left:right]
+    strip = select_soundtrack_channel(strip, soundtrack_color)
+    strip = rotate_image(strip, rotate).astype(np.float64)
+    # Cap the column count -- correlation quality barely improves past this
+    # and it keeps wide strips (e.g. rotated 4K scans) fast.
+    step = max(1, strip.shape[1] // 128)
+    return np.diff(strip[:, ::step], axis=0)
+
+
+def _best_pitch_shift(a, b, min_shift, min_rows):
+    """Find the shift s maximizing the normalized correlation of a[y] with
+    b[y + s] (summed over columns), for min_shift <= |s|, via FFT. Returns
+    (s as float with sub-row parabolic refinement, correlation)."""
+    H = a.shape[0]
+    n = 2 * H
+    fa = np.fft.rfft(a, n=n, axis=0)
+    fb = np.fft.rfft(b, n=n, axis=0)
+    xc = np.fft.irfft(np.conj(fa) * fb, n=n, axis=0).sum(axis=1)  # xc[s mod n]
+
+    ea = np.concatenate([[0.0], np.cumsum((a * a).sum(axis=1))])
+    eb = np.concatenate([[0.0], np.cumsum((b * b).sum(axis=1))])
+
+    shifts = np.arange(-(H - min_rows), H - min_rows + 1)
+    shifts = shifts[np.abs(shifts) >= min_shift]
+    if shifts.size == 0:
+        return 0.0, 0.0
+    pos = shifts >= 0
+    # s >= 0: a[0:H-s] vs b[s:H];  s < 0: a[-s:H] vs b[0:H+s]
+    Ea = np.where(pos, ea[H - shifts.clip(min=0)] - ea[0], ea[H] - ea[(-shifts).clip(min=0)])
+    Eb = np.where(pos, eb[H] - eb[shifts.clip(min=0)], eb[H + shifts.clip(max=0)] - eb[0])
+    denom = np.sqrt(Ea * Eb)
+    scores = np.where(denom > 0, xc[shifts % n] / np.where(denom > 0, denom, 1.0), 0.0)
+
+    k = int(np.argmax(scores))
+    best = float(shifts[k])
+    if 0 < k < len(scores) - 1 and shifts[k + 1] - shifts[k - 1] == 2:
+        y0, y1, y2 = scores[k - 1], scores[k], scores[k + 1]
+        d = y0 - 2 * y1 + y2
+        if d < 0:
+            best += 0.5 * (y0 - y2) / d
+    return best, float(scores[k])
+
+
+def measure_frame_pitch(source, top, bottom, left, right, rotate=0,
+                        soundtrack_color="B&W", start_frame=0, end_frame=None,
+                        num_pairs=32, min_corr=0.3, cluster_rows=3.0):
+    """Measure how far the film moves (in rows of the rotated crop) from one
+    source frame to the next, and what that means for the current crop.
+
+    For a registered scan, the exact same piece of soundtrack shows up in
+    frame i at row y and in frame i+1 at row y + pitch (or y - pitch). The
+    crop's track height must be at least the pitch, or samples are missing
+    at every frame join -- overlap stitching can only remove duplicated
+    samples, never fill a gap. Any extra height beyond the pitch is genuine
+    overlap, which the overlap search can then find and trim.
+
+    Samples *num_pairs* consecutive-frame pairs spread across
+    [start_frame, end_frame], keeps those whose correlation reaches
+    *min_corr* (silent/flat pairs can't be matched), then keeps the largest
+    cluster of shifts agreeing within *cluster_rows* (rejecting the odd pair
+    that locks onto a wrong peak, or spans a splice) and takes its median.
+
+    Returns a dict with:
+      pitch           measured pitch in rows (float, sub-row), or None
+      direction       +1 if content moves toward higher rows from frame i to
+                      i+1, -1 if toward lower rows, None if unmeasured
+      reverse_for_continuity
+                      the Reverse setting under which consecutive frames'
+                      rows join up continuously (rows read top->bottom);
+                      flipping the rows instead (rotate 180) inverts it
+      track_height    bottom - top of the current crop (rows along time)
+      missing_rows    pitch - track_height when the crop is too short, else 0
+      overlap_rows    track_height - pitch when the crop overlaps, else 0
+      suggested_overlap_fraction
+                      smallest --overlap fraction whose search window covers
+                      the real overlap with some margin (when overlap_rows > 0)
+      pairs_used, pairs_tried, pairs (per-pair [frame, shift, corr])
+    """
+    n = source.num_frames
+    if end_frame is None:
+        end_frame = n - 1
+    start_frame = max(0, min(start_frame, n - 2))
+    end_frame = max(start_frame + 1, min(end_frame, n - 1))
+    if n < 2:
+        raise ValueError("Need at least 2 frames to measure frame pitch")
+
+    track_height = (right - left) if rotate in (90, 270) else (bottom - top)
+    firsts = np.unique(np.linspace(start_frame, end_frame - 1, num_pairs).round().astype(int))
+
+    pairs = []
+    shifts = []
+    for i in firsts:
+        img_a = source.load_frame(int(i))
+        img_b = source.load_frame(int(i) + 1)
+        if img_a is None or img_b is None:
+            continue
+        a = _pitch_strip(img_a, top, bottom, left, right, rotate, soundtrack_color)
+        b = _pitch_strip(img_b, top, bottom, left, right, rotate, soundtrack_color)
+        if a.shape != b.shape or a.shape[0] < 8:
+            continue
+        H = a.shape[0]
+        # A registered scan's static elements (gate edges, frame-line
+        # shadows) peak at shift ~0; the real pitch is far larger.
+        s, c = _best_pitch_shift(a, b, min_shift=max(4, H // 5), min_rows=max(16, H // 10))
+        pairs.append([int(i), round(float(s), 2), round(float(c), 3)])
+        if c >= min_corr:
+            shifts.append(s)
+
+    result = {
+        "pitch": None, "direction": None, "reverse_for_continuity": None,
+        "track_height": int(track_height), "missing_rows": 0.0, "overlap_rows": 0.0,
+        "suggested_overlap_fraction": None,
+        "pairs_used": len(shifts), "pairs_tried": len(pairs), "pairs": pairs,
+    }
+    if not shifts:
+        return result
+
+    shifts = np.array(shifts)
+    support = [(np.abs(shifts - v) <= cluster_rows).sum() for v in shifts]
+    center = shifts[int(np.argmax(support))]
+    cluster = shifts[np.abs(shifts - center) <= cluster_rows]
+    direction = 1 if center > 0 else -1
+    same_dir = np.abs(cluster)
+    pitch = float(np.median(same_dir))
+    result.update({
+        "pitch": round(float(pitch), 2),
+        "direction": int(direction),
+        # direction +1: row y of frame i reappears lower down in frame i+1,
+        # so frame i+1's bottom continues into frame i's top -- reading rows
+        # top->bottom only joins up with frames in descending order.
+        "reverse_for_continuity": bool(direction > 0),
+        "pairs_used": int(len(same_dir)),
+    })
+    diff = track_height - pitch
+    if diff < 0:
+        result["missing_rows"] = round(-diff, 2)
+    else:
+        result["overlap_rows"] = round(diff, 2)
+        if track_height > 0:
+            frac = (diff + max(4.0, 0.02 * track_height)) / track_height
+            result["suggested_overlap_fraction"] = round(min(0.5, float(np.ceil(frac * 100) / 100)), 2)
+    return result
+
+
+def describe_pitch_report(report, reverse):
+    """Human-readable lines (and warnings) for a measure_frame_pitch() result,
+    given the current Reverse setting. Shared by the CLI and the server so
+    both give the same advice."""
+    lines = []
+    pitch = report["pitch"]
+    if pitch is None:
+        lines.append(
+            f"Frame pitch: could not be measured ({report['pairs_tried']} frame pairs "
+            "tried, none matched confidently -- try a range with audible sound)."
+        )
+        return lines
+    th = report["track_height"]
+    lines.append(
+        f"Frame pitch: {pitch:.1f} rows (from {report['pairs_used']}/{report['pairs_tried']} "
+        f"frame pairs); track height: {th} rows."
+    )
+    if report["missing_rows"] > 0:
+        lines.append(
+            f"WARNING: track height is {report['missing_rows']:.1f} rows shorter than the frame "
+            f"pitch, so samples are missing at every frame join (heard as a pop). Overlap "
+            f"stitching can't fill a gap. Increase the track height to at least "
+            f"{int(np.ceil(pitch))} rows -- ideally ~{int(np.ceil(pitch * 1.1))} so there's "
+            f"real overlap to align."
+        )
+    else:
+        lines.append(
+            f"Overlap between frames: ~{report['overlap_rows']:.1f} rows. Use an overlap "
+            f"fraction of at least {report['suggested_overlap_fraction']:.2f}, or lock the "
+            f"offset at {int(round(report['overlap_rows']))}."
+        )
+    want = report["reverse_for_continuity"]
+    if bool(reverse) != want:
+        lines.append(
+            f"WARNING: frame joins only line up with Reverse {'ON' if want else 'OFF'} "
+            f"(currently {'ON' if reverse else 'OFF'}). Alternatively rotate 180 degrees and "
+            f"keep Reverse {'ON' if reverse else 'OFF'} -- that plays the other time direction, "
+            f"so pick whichever sounds forwards."
+        )
+    else:
+        lines.append(f"Reverse {'ON' if reverse else 'OFF'} gives continuous frame joins.")
+    return lines
 
 
 class ProgressThrottle:
@@ -1292,7 +1591,8 @@ def extract_audio(source, top, bottom, left, right,
                   binary_lb=96, binary_ub=255, dmin_value=None,
                   integrate=False, bit_depth="int16", cancel_event=None,
                   progress_min_interval=0.1, channel_order="LR",
-                  overlap_mode="auto", locked_offset=0):
+                  overlap_mode="auto", locked_offset=0, dump_crops_dir=None,
+                  flat_field=True, keep_tail=False):
     """Run the full extraction pipeline. Returns (sample_rate, sample_array).
 
     *source* is a FrameSource object (ImageSequenceSource or VideoSource).
@@ -1339,6 +1639,13 @@ def extract_audio(source, top, bottom, left, right,
     bounds the search window compute_robust_overlap_offset() uses. If
     *locked_offset* is 0 or negative, "locked" mode falls back to "auto"'s
     automatic computation.
+    *flat_field* (default True) subtracts the scan's fixed per-row
+    brightness pattern (uneven illumination) from every frame before
+    overlap resolution and stitching -- see remove_fixed_pattern(). It's a
+    no-op for ranges shorter than FLAT_FIELD_MIN_FRAMES usable frames.
+    *dump_crops_dir*, if given, receives each frame's cropped/corrected
+    soundtrack image as frame_NNNNNN.png (numbered by picture frame) for
+    debugging; the directory must already exist.
     *start_frame* and *end_frame* allow processing a sub-range of frames
     (end_frame is inclusive; defaults to the last frame) — this is the
     picture frame range; it stays fixed regardless of *audio_offset*.
@@ -1348,18 +1655,20 @@ def extract_audio(source, top, bottom, left, right,
     [start_frame, end_frame] is read for audio at (idx - audio_offset)
     rather than idx itself.
 
-    The returned audio is NOT the same length as the picture range: it
-    starts with audio_offset frames of silence (there is no scanned
-    soundtrack before frame 0, so the first audio_offset picture frames
-    have nothing to play), and it *extends* audio_offset frames past
-    end_frame (the source frames at the very end of the scan hold real
-    soundtrack data for picture positions beyond end_frame that were
-    simply never scanned as picture — that real audio is kept rather than
-    discarded). Net result: len(audio) == len(picture) + audio_offset
-    frames' worth of samples, with a silent lead-in and a "real audio, no
-    picture" tail. Callers muxing this against a picture track should NOT
-    trim to the shorter stream (e.g. ffmpeg's -shortest) — the picture
-    track ending before the audio track does is expected.
+    By default the returned audio is exactly as long as the picture range
+    ((end_frame - start_frame + 1) / fps seconds), so it lines up 1:1 with
+    the source video/sequence. It starts with audio_offset frames of
+    silence when the range begins near frame 0 (there is no scanned
+    soundtrack before frame 0, so those picture frames have nothing to
+    play); with a negative audio_offset the silence is at the end instead.
+
+    *keep_tail* (default False) additionally extends the output
+    audio_offset frames past end_frame: the source frames at the very end
+    of the range hold real soundtrack for picture positions beyond
+    end_frame that were never scanned as picture. With it, len(audio) ==
+    len(picture) + audio_offset frames' worth of samples -- a "real audio,
+    no picture" tail. Callers muxing that against a picture track should
+    NOT trim to the shorter stream (e.g. ffmpeg's -shortest).
     """
     # Shared across the whole run so every phase's progress reports go
     # through the same wall-clock-time throttle (see ProgressThrottle) --
@@ -1389,10 +1698,12 @@ def extract_audio(source, top, bottom, left, right,
     start_frame = max(0, start_frame)
 
     _phase("Processing frames")
-    # Extend past end_frame by audio_offset frames to capture the real
-    # trailing soundtrack data described above (only when audio_offset is
-    # positive -- the physically-typical case of sound printed earlier).
-    indices = list(range(start_frame, end_frame + 1 + max(audio_offset, 0)))
+    # With keep_tail, extend past end_frame by audio_offset frames to
+    # capture the real trailing soundtrack data described above (only when
+    # audio_offset is positive -- the physically-typical case of sound
+    # printed earlier). Otherwise the output matches the picture range.
+    tail = max(audio_offset, 0) if keep_tail else 0
+    indices = list(range(start_frame, end_frame + 1 + tail))
     if reverse:
         indices = indices[::-1]
     total = len(indices)
@@ -1455,6 +1766,9 @@ def extract_audio(source, top, bottom, left, right,
             dmin_value=dmin_value,
             integrate=integrate,
         )
+        if dump_crops_dir:
+            dump_path = os.path.join(dump_crops_dir, f"frame_{indices[position]:06d}.png")
+            cv2.imwrite(dump_path, (corrected * 255).astype(np.uint8))
         if stereo:
             l_ch, r_ch = extract_stereo_scanline_audio(corrected)
             all_left[position] = l_ch
@@ -1506,6 +1820,12 @@ def extract_audio(source, top, bottom, left, right,
 
     if len(missing_indices) == len(all_left):
         raise ValueError("No frames were successfully processed")
+
+    if flat_field:
+        _phase("Removing fixed pattern", reset_progress=True)
+        remove_fixed_pattern(all_left, exclude=missing_indices)
+        if stereo:
+            remove_fixed_pattern(all_right, exclude=missing_indices)
 
     if missing_indices:
         template = next(chunk for chunk in all_left if chunk is not None)
@@ -1637,14 +1957,20 @@ def _write_wav_int24(buf, sample_rate, samples):
     buf.write(data)
 
 
+def _write_wav(buf, sample_rate, samples, bit_depth):
+    """Write *samples* (as returned by extract_audio()) to the binary file
+    object *buf* in the WAV sample format matching *bit_depth*."""
+    if bit_depth == "int24":
+        _write_wav_int24(buf, sample_rate, samples)
+    else:
+        wavfile.write(buf, sample_rate, samples)
+
+
 def extract_audio_to_wav_bytes(source, bit_depth="int16", **kwargs):
     """Run extraction and return the WAV file as an in-memory bytes object."""
     sr, samples = extract_audio(source, bit_depth=bit_depth, **kwargs)
     buf = io.BytesIO()
-    if bit_depth == "int24":
-        _write_wav_int24(buf, sr, samples)
-    else:
-        wavfile.write(buf, sr, samples)
+    _write_wav(buf, sr, samples, bit_depth)
     buf.seek(0)
     return buf.read()
 
@@ -1663,18 +1989,37 @@ def main():
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    num_frames = source.num_frames
     if source.fps is not None:
-        print(f"Video source: {num_frames} frames at {source.fps:.3f} fps")
-        if args.fps == 24.0:  # default — override with video fps
-            args.fps = source.fps
+        print(f"Video source: {source.num_frames} frames at {source.fps:.3f} fps")
     else:
-        print(f"Image sequence: {num_frames} frames")
+        print(f"Image sequence: {source.num_frames} frames")
+    if args.fps is None:
+        args.fps = source.fps if source.fps is not None else 24.0
+    print(f"Frame rate: {args.fps:.3f} fps")
 
     top, bottom, left, right = args.crop
     print(f"Crop region: top={top} bottom={bottom} left={left} right={right}")
     print(f"Soundtrack color mode: {args.soundtrack_color}")
+
+    if args.measure_pitch:
+        try:
+            report = measure_frame_pitch(
+                source, top, bottom, left, right, rotate=args.rotate,
+                soundtrack_color=args.soundtrack_color,
+                start_frame=args.start_frame, end_frame=args.end_frame,
+            )
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        for line in describe_pitch_report(report, args.reverse):
+            print(line)
+        sys.exit(0)
+
     print(f"Audio offset: {args.audio_offset} frames")
+    if args.stereo:
+        print(f"Channels: stereo (order={args.channel_order})")
+    else:
+        print("Channels: mono")
     if args.integrate:
         print("Pixel value mode: Average Pixel Value (SVA integration)")
     else:
@@ -1691,164 +2036,55 @@ def main():
         os.makedirs(args.dump_crops, exist_ok=True)
         print(f"Dumping cropped images to '{args.dump_crops}/'")
 
-    # --- Process frames ---
-    # Extend past the last picture frame by audio_offset frames: the source
-    # frames at the very end of the scan hold real soundtrack data for
-    # picture positions beyond num_frames - 1 that were never scanned as
-    # picture -- see extract_audio()'s docstring for the full explanation.
-    indices = list(range(num_frames + max(args.audio_offset, 0)))
-    if args.reverse:
-        indices = indices[::-1]
-    total_indices = len(indices)
-    # See extract_audio()'s matching comment: source_indices is a constant
-    # shift of `indices`, so it's contiguous ascending/descending too.
-    # VideoSource frames are decoded in ascending source order below
-    # (regardless of args.reverse) and placed into their correct output
-    # position via position_by_source_idx.
-    source_indices = [frame_idx - args.audio_offset for frame_idx in indices]
+    # --- Run the same pipeline the GUI uses (server.py's /api/extract) ---
+    def _progress(current, total):
+        if total:
+            print(f"  {current}/{total}", file=sys.stderr)
 
-    all_samples = [None] * total_indices
-    missing_indices = []
-    completed = 0
-    progress_lock = threading.Lock()
-
-    def _mark_done():
-        nonlocal completed
-        with progress_lock:
-            completed += 1
-            current = completed
-        if current % 50 == 0 or current == total_indices:
-            print(f"  Processed {current}/{total_indices} frames", file=sys.stderr)
-
-    def _process_frame(position, img):
-        # May be called from worker threads (possibly concurrently, for
-        # distinct positions) by the thread pools below -- see the matching
-        # comment in extract_audio()'s _process_frame for why that's safe.
-        frame_idx = indices[position]
-        img_corrected = crop_and_correct(
-            img,
-            top,
-            bottom,
-            left,
-            right,
+    try:
+        sample_rate, samples = extract_audio(
+            source, top, bottom, left, right,
             rotate=args.rotate,
             negative=args.negative,
+            fps=args.fps,
+            sample_rate=args.sample_rate,
+            hpf=args.hpf,
+            lpf=args.lpf,
+            overlap=args.overlap,
+            overlap_mode=args.overlap_mode,
+            locked_offset=args.locked_offset,
+            audio_offset=args.audio_offset,
+            stereo=args.stereo,
+            channel_order=args.channel_order,
+            reverse=args.reverse,
+            start_frame=args.start_frame,
+            end_frame=args.end_frame,
             soundtrack_color=args.soundtrack_color,
             dmin_percentile=args.dmin_percentile,
             dmin_headroom=args.dmin_headroom,
+            dmin_value=args.dmin_value,
             binary_mask=args.binary_mask,
             binary_lb=args.binary_lb,
             binary_ub=args.binary_ub,
-            dmin_value=args.dmin_value,
             integrate=args.integrate,
+            bit_depth=args.bit_depth,
+            progress_callback=_progress,
+            phase_callback=lambda msg: print(f"{msg}...", file=sys.stderr),
+            progress_min_interval=2.0,
+            dump_crops_dir=args.dump_crops,
+            flat_field=args.flat_field,
+            keep_tail=args.keep_tail_audio,
         )
-
-        # Dump cropped image if requested
-        if args.dump_crops:
-            dump_path = os.path.join(args.dump_crops, f"frame_{frame_idx:06d}.png")
-            cv2.imwrite(dump_path, (img_corrected * 255).astype(np.uint8))
-
-        # Extract audio: mean brightness per row → one sample per scanline
-        all_samples[position] = extract_scanline_audio(img_corrected)
-        _mark_done()
-
-    def _note_missing(position):
-        # No corresponding source frame for this picture frame's
-        # audio_offset-shifted soundtrack position -- most commonly
-        # because frame_idx - args.audio_offset is before the start of
-        # the scan. Backfilled with silence below (once a real chunk's
-        # length is known) rather than dropped: dropping would shrink
-        # the output track by audio_offset frames' worth of time and
-        # slide all audio earlier, silently undoing the offset instead
-        # of applying it.
-        print(f"  Note: no source frame at {source_indices[position]} "
-              f"(audio_offset={args.audio_offset}); using silence.", file=sys.stderr)
-        missing_indices.append(position)
-
-    num_workers = _default_pool_size()
-
-    if isinstance(source, VideoSource):
-        position_by_source_idx = {}
-        for position, s_idx in enumerate(source_indices):
-            if s_idx < 0 or s_idx >= source.num_frames:
-                _note_missing(position)
-                _mark_done()
-            else:
-                position_by_source_idx[s_idx] = position
-
-        processed = _run_video_frame_pool(
-            source, position_by_source_idx, _process_frame, None, num_workers
-        )
-        for s_idx, position in position_by_source_idx.items():
-            if position not in processed:
-                _note_missing(position)
-                _mark_done()
-    else:
-        def _load_one(position):
-            return source.load_frame(source_indices[position])
-
-        positions = list(range(total_indices))
-        processed = _run_sequence_frame_pool(
-            positions, _load_one, _process_frame, None, num_workers
-        )
-        for position in positions:
-            if position not in processed:
-                _note_missing(position)
-                _mark_done()
-
-    if len(missing_indices) == len(all_samples):
-        print("Error: no frames were successfully processed", file=sys.stderr)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if missing_indices:
-        template = next(chunk for chunk in all_samples if chunk is not None)
-        silence = np.zeros_like(template)
-        for i in missing_indices:
-            all_samples[i] = silence.copy()
-
-    # Stitch frames with overlap detection and cross-fade
-    offsets = _resolve_overlap_offsets(
-        all_samples, None, False, args.overlap, args.overlap_mode, args.locked_offset
-    )
-    if offsets is not None:
-        print(f"Stitching frames with overlap offset (mode={args.overlap_mode})...")
-        raw_signal = apply_overlap_offsets(all_samples, offsets)
-    else:
-        raw_signal = np.concatenate(all_samples)
-    native_rate = len(all_samples[0]) * args.fps  # use single-frame length for native rate
-    print(f"Raw signal: {len(raw_signal)} samples at native rate ~{native_rate:.0f} Hz")
-
-    # --- Resample to target sample rate ---
-    # Target length is anchored to the true elapsed time (frame count / fps),
-    # not to len(raw_signal): overlap-based stitching above removes
-    # genuinely duplicated (overscanned) content, which shortens raw_signal
-    # without changing how much real time these frames actually span.
-    # Deriving the target from raw_signal's length would shrink the output
-    # audio by however much overlap was removed.
-    target_num_samples = int(round(len(all_samples) * args.sample_rate / args.fps))
-    print(f"Resampling to {args.sample_rate} Hz ({target_num_samples} samples)...")
-    signal = resample(raw_signal, target_num_samples)
-
-    # --- Post-processing filters ---
-    # Low-pass filter (anti-aliasing / noise removal)
-    print(f"Applying low-pass filter at {args.lpf} Hz...")
-    signal = apply_lowpass(signal, args.lpf, args.sample_rate)
-
-    # High-pass filter (DC bias removal — the critical step)
-    print(f"Applying high-pass filter at {args.hpf} Hz...")
-    signal = apply_highpass(signal, args.hpf, args.sample_rate)
-
-    # --- Normalize to signed 16-bit range ---
-    peak = np.max(np.abs(signal))
-    if peak > 0:
-        signal = signal / peak  # normalize to [-1.0, +1.0]
-    signal_int16 = np.clip(signal * 32767, -32768, 32767).astype(np.int16)
-
     # --- Write WAV ---
-    wavfile.write(args.output, args.sample_rate, signal_int16)
-    duration = len(signal_int16) / args.sample_rate
-    print(f"Wrote {args.output}: {duration:.2f}s, {args.sample_rate} Hz, 16-bit mono")
-
+    with open(args.output, "wb") as f:
+        _write_wav(f, sample_rate, samples, args.bit_depth)
+    duration = len(samples) / sample_rate
+    channels_desc = "stereo" if args.stereo else "mono"
+    print(f"Wrote {args.output}: {duration:.2f}s, {sample_rate} Hz, {args.bit_depth} {channels_desc}")
 
 if __name__ == "__main__":
     main()

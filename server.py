@@ -445,6 +445,35 @@ def get_overlap_waveform(
     return result
 
 
+@app.get("/api/measure-pitch")
+def measure_pitch(
+    top: int = Query(0),
+    bottom: int = Query(0),
+    left: int = Query(0),
+    right: int = Query(0),
+    rotate: int = Query(0),
+    soundtrack_color: Literal["B&W", "High-Magenta", "Cyan"] = Query("B&W"),
+    start_frame: int = Query(0),
+    end_frame: int | None = Query(None),
+    reverse: bool = Query(False),
+):
+    """Measure the frame pitch (film travel between consecutive frames, in
+    rows) and report whether the current track height / Reverse setting
+    give seamless frame joins. See decoder.measure_frame_pitch()."""
+    _check_loaded()
+    source = _state["source"]
+    try:
+        report = decoder.measure_frame_pitch(
+            source, top, bottom, left, right, rotate=rotate,
+            soundtrack_color=soundtrack_color,
+            start_frame=start_frame, end_frame=end_frame,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    report["messages"] = decoder.describe_pitch_report(report, reverse)
+    return report
+
+
 class ExtractRequest(BaseModel):
     top: int
     bottom: int
@@ -466,6 +495,8 @@ class ExtractRequest(BaseModel):
     overlap: float = 0.25
     overlap_mode: Literal["auto", "locked"] = "auto"
     locked_offset: int = 0
+    flat_field: bool = True
+    keep_tail: bool = False
     audio_offset: int = 21
     soundtrack_color: Literal["B&W", "High-Magenta", "Cyan"] = "B&W"
     reverse: bool = False
@@ -539,6 +570,8 @@ def extract(req: ExtractRequest):
                 overlap=req.overlap,
                 overlap_mode=req.overlap_mode,
                 locked_offset=req.locked_offset,
+                flat_field=req.flat_field,
+                keep_tail=req.keep_tail,
                 audio_offset=req.audio_offset,
                 soundtrack_color=req.soundtrack_color,
                 stereo=req.stereo,
@@ -721,6 +754,8 @@ def export_video(req: ExtractRequest):
                     overlap=req.overlap,
                     overlap_mode=req.overlap_mode,
                     locked_offset=req.locked_offset,
+                    flat_field=req.flat_field,
+                    keep_tail=req.keep_tail,
                     audio_offset=req.audio_offset,
                     soundtrack_color=req.soundtrack_color,
                     stereo=req.stereo,
@@ -1063,13 +1098,13 @@ def _mux_video_source(video_path, wav_path, out_path, fps, start_frame, end_fram
                        cancel_event=None, progress_callback=None):
     """Mux extracted WAV audio onto a trimmed copy of the original video (stream-copy video).
 
-    The video input is trimmed to [start_frame, end_frame] here. The WAV is
-    NOT the same length: extract_audio() pads it with audio_offset frames of
-    leading silence and audio_offset frames of real trailing audio beyond
-    end_frame (see its docstring) — so it always ends up a bit longer than
-    the trimmed video. No -shortest here: the output is intentionally
-    allowed to run past the video's end with audio-only content, rather than
-    silently clipping that trailing real audio to match the shorter video.
+    The video input is trimmed to [start_frame, end_frame] here. By default
+    the WAV is the same length (extract_audio() fills the audio_offset
+    lead-in with silence). With keep_tail it's audio_offset frames longer
+    (real trailing audio beyond end_frame, see extract_audio()'s docstring).
+    No -shortest here: in that case the output is intentionally allowed to
+    run past the video's end with audio-only content, rather than silently
+    clipping that trailing real audio to match the shorter video.
     """
     start_time = start_frame / fps
     end_time = (end_frame + 1) / fps
@@ -1099,8 +1134,8 @@ def _mux_video_source(video_path, wav_path, out_path, fps, start_frame, end_fram
     ]
     # ffmpeg's out_time tracks encoded *output* duration, which -- with no
     # -shortest -- runs past `duration` (the trimmed video length) to match
-    # the WAV's own length (audio_offset padding makes it longer, see this
-    # function's docstring). Use the WAV's real duration as the progress
+    # the WAV's own length (longer with keep_tail, see this function's
+    # docstring). Use the WAV's real duration as the progress
     # total so the percentage doesn't hit 100% before muxing actually ends.
     with wave.open(wav_path) as wf:
         total_duration = (wf.getnframes() / wf.getframerate()) if wf.getframerate() else duration
@@ -1111,12 +1146,11 @@ def _render_image_sequence(source, wav_path, out_path, fps, rotate, start_frame,
                             cancel_event=None, progress_callback=None):
     """Build a concat-demuxer list from the full original scan frames and render to MP4.
 
-    The picture track spans exactly [start_frame, end_frame]. The WAV is
-    longer than that (see extract_audio()'s docstring: audio_offset frames
-    of leading silence plus audio_offset frames of real trailing audio
-    beyond end_frame), so the picture stream intentionally ends before the
-    audio does. No -shortest here: that would silently clip the real
-    trailing audio to match the shorter picture track.
+    The picture track spans exactly [start_frame, end_frame]. The WAV matches
+    that by default; with keep_tail it's longer (audio_offset frames of real
+    trailing audio beyond end_frame, see extract_audio()'s docstring), so
+    the picture stream intentionally ends before the audio does. No
+    -shortest here: that would silently clip the real trailing audio.
     """
     frame_duration = 1.0 / fps
     list_path = os.path.join(tmpdir, "frames.txt")
@@ -1159,9 +1193,9 @@ def _render_image_sequence(source, wav_path, out_path, fps, rotate, start_frame,
         "-progress", "pipe:1", "-nostats",
         out_path,
     ]
-    # Same reasoning as _mux_video_source(): use the WAV's own (longer, due
-    # to audio_offset padding) duration as the progress total rather than
-    # the picture track's shorter duration.
+    # Same reasoning as _mux_video_source(): use the WAV's own duration
+    # (longer with keep_tail) as the progress total rather than the picture
+    # track's duration.
     with wave.open(wav_path) as wf:
         total_duration = (wf.getnframes() / wf.getframerate()) if wf.getframerate() else (end_frame - start_frame + 1) / fps
     _run_subprocess_cancellable(cmd, cancel_event, progress_callback, total_duration)
