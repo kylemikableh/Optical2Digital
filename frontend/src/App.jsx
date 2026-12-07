@@ -246,7 +246,17 @@ function App() {
   const [overlapMode, setOverlapMode] = useState('auto')
   const [lockedOffset, setLockedOffset] = useState(0) // absolute rows; 0 = never locked
   const [lockedFromFrame, setLockedFromFrame] = useState(null) // frameIndex the lock was captured from
+  // Subtract the per-row brightness pattern every frame shares (uneven scan
+  // illumination) before stitching -- otherwise it steps at every frame join.
+  const [flatField, setFlatField] = useState(true)
+  // Result of /api/measure-pitch for the current crop columns/rotation.
+  const [pitchReport, setPitchReport] = useState(null)
+  const [pitchLoading, setPitchLoading] = useState(false)
+  const [pitchError, setPitchError] = useState(null)
   const [audioOffset, setAudioOffset] = useState(21)
+  // Extend the WAV audioOffset frames past the last picture frame (real
+  // soundtrack with no matching picture). Off = WAV matches picture length.
+  const [keepTail, setKeepTail] = useState(false)
   const [soundtrackColor, setSoundtrackColor] = useState('B&W')
   const [reverse, setReverse] = useState(false)
   const [stereo, setStereo] = useState(true)
@@ -254,6 +264,10 @@ function App() {
   const [showStereoGuides, setShowStereoGuides] = useState(true)
   const [showZoom, setShowZoom] = useState(true)
   const [zoomLevel, setZoomLevel] = useState(6)
+  // Display-only brightness multiplier for the frame preview (CSS filter on
+  // the raw image) -- helps spot frame lines on dark scans. Never sent to
+  // the server; extraction is unaffected.
+  const [viewBrightness, setViewBrightness] = useState(1)
   const [startFrame, setStartFrame] = useState(0)
   const [endFrame, setEndFrame] = useState(0)
   const [showOverlapPreview, setShowOverlapPreview] = useState(false)
@@ -357,13 +371,16 @@ function App() {
         setOverlapMode(saved.overlapMode === 'locked' ? 'locked' : 'auto')
         setLockedOffset(Number(saved.lockedOffset ?? 0))
         setLockedFromFrame(typeof saved.lockedFromFrame === 'number' ? saved.lockedFromFrame : null)
+        setFlatField(saved.flatField ?? true)
         setAudioOffset(saved.audioOffset ?? 21)
+        setKeepTail(saved.keepTail ?? false)
         setSoundtrackColor(saved.soundtrackColor ?? 'B&W')
         setReverse(saved.reverse ?? false)
         setStereo(saved.stereo ?? true)
         setChannelOrder(saved.channelOrder === 'RL' ? 'RL' : 'LR')
         setShowStereoGuides(saved.showStereoGuides ?? true)
         setShowZoom(saved.showZoom ?? true)
+        setViewBrightness(saved.viewBrightness ?? 1)
         setZoomLevel(saved.zoomLevel ?? 6)
         setStartFrame(saved.startFrame ?? 0)
         setEndFrame(saved.endFrame ?? data.num_frames - 1)
@@ -417,16 +434,16 @@ function App() {
       cropTop, trackHeight, cropLeft, cropRight,
       rotate, negative,
       dminValue, dminHeadroom, binaryMask, binaryLb, binaryUb, integrate,
-      fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, lockedFromFrame, audioOffset, soundtrackColor, reverse, stereo, channelOrder, showStereoGuides,
-      showZoom, zoomLevel,
+      fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, lockedFromFrame, flatField, audioOffset, keepTail, soundtrackColor, reverse, stereo, channelOrder, showStereoGuides,
+      showZoom, zoomLevel, viewBrightness,
       startFrame, endFrame,
       showOverlapPreview,
     })
   }, [loaded, inputDir, cropTop, trackHeight, cropLeft, cropRight,
       rotate, negative,
       dminValue, dminHeadroom, binaryMask, binaryLb, binaryUb, integrate,
-      fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, lockedFromFrame, audioOffset, soundtrackColor, reverse, stereo, channelOrder, showStereoGuides,
-      showZoom, zoomLevel,
+      fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, lockedFromFrame, flatField, audioOffset, keepTail, soundtrackColor, reverse, stereo, channelOrder, showStereoGuides,
+      showZoom, zoomLevel, viewBrightness,
       startFrame, endFrame,
       showOverlapPreview])
 
@@ -557,6 +574,7 @@ function App() {
         Math.max(zoomPanelMargin, hoverZoom.renderedHeight - zoomPanelSize - zoomPanelMargin),
       )
     : zoomPanelMargin
+  const rawViewStyle = viewBrightness !== 1 ? { filter: `brightness(${viewBrightness})` } : undefined
   const zoomTranslateX = hoverZoom ? (zoomPanelSize / 2) - (hoverZoom.relX * zoomLevel) : 0
   const zoomTranslateY = hoverZoom ? (zoomPanelSize / 2) - (hoverZoom.relY * zoomLevel) : 0
 
@@ -570,6 +588,65 @@ function App() {
       default:  return { top: sTop, bottom: sBot, left: sLeft, right: sRight }
     }
   }
+
+  // --- Frame pitch measurement: how far the film travels between frames,
+  // compared against the current track height / Reverse setting. Only the
+  // pitch itself (and the join direction) comes from the server; the
+  // warnings below are derived live from the current trackHeight/reverse so
+  // they stay accurate as the user adjusts the crop. The pitch measurement
+  // does depend on the across-track crop and rotation, so it's dropped when
+  // those change.
+  useEffect(() => {
+    setPitchReport(null)
+    setPitchError(null)
+  }, [inputDir, rotate, cropLeft, cropRight, soundtrackColor])
+
+  const measurePitch = useCallback(async () => {
+    if (!loaded) return
+    setPitchLoading(true)
+    setPitchError(null)
+    try {
+      const imgCrop = screenToImageCrop(cropTop, cropTop + trackHeight, cropLeft, cropRight)
+      const p = new URLSearchParams({
+        top: imgCrop.top, bottom: imgCrop.bottom, left: imgCrop.left, right: imgCrop.right,
+        rotate, soundtrack_color: soundtrackColor, reverse,
+        start_frame: startFrame,
+      })
+      if (endFrame > startFrame) p.set('end_frame', endFrame)
+      const res = await fetch(`${API}/api/measure-pitch?${p.toString()}`)
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        throw new Error(err.detail || `HTTP ${res.status}`)
+      }
+      setPitchReport(await res.json())
+    } catch (e) {
+      setPitchReport(null)
+      setPitchError(e.message)
+    } finally {
+      setPitchLoading(false)
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, cropTop, trackHeight, cropLeft, cropRight, rotate, soundtrackColor, reverse, startFrame, endFrame, frameWidth, frameHeight])
+
+  const pitchAdvice = (() => {
+    if (!pitchReport || pitchReport.pitch == null) return null
+    const pitch = pitchReport.pitch
+    const missing = pitch - trackHeight
+    const advice = { pitch, missing: missing > 0.5 ? missing : 0 }
+    if (advice.missing) {
+      const ideal = Math.ceil(pitch * 1.1)
+      const room = screenHeight - cropTop
+      advice.suggestedHeight = Math.min(ideal, room)
+      advice.fits = advice.suggestedHeight >= Math.ceil(pitch)
+    } else {
+      const over = Math.max(0, trackHeight - pitch)
+      advice.overlapRows = over
+      advice.suggestedOverlap = Math.min(0.5, Math.ceil(((over + Math.max(4, 0.02 * trackHeight)) / trackHeight) * 100) / 100)
+    }
+    advice.reverseOk = Boolean(reverse) === Boolean(pitchReport.reverse_for_continuity)
+    advice.wantReverse = Boolean(pitchReport.reverse_for_continuity)
+    return advice
+  })()
 
   // --- Overlap/splice preview (bottom of current frame spliced against the
   // top of the next frame, plus a waveform of the same join) ---
@@ -636,13 +713,16 @@ function App() {
         overlapMode,
         lockedOffset,
         lockedFromFrame,
+        flatField,
         audioOffset,
+        keepTail,
         soundtrackColor,
         reverse,
         stereo,
         channelOrder,
         showStereoGuides,
         showZoom,
+        viewBrightness,
         zoomLevel,
         startFrame,
         endFrame,
@@ -672,7 +752,7 @@ function App() {
     a.click()
     URL.revokeObjectURL(url)
     setStatus(`Saved settings file: ${filename}`)
-  }, [hasNativeBrowse, inputDir, cropTop, trackHeight, cropLeft, cropRight, rotate, negative, dminValue, dminHeadroom, binaryMask, binaryLb, binaryUb, integrate, fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, lockedFromFrame, audioOffset, soundtrackColor, reverse, stereo, channelOrder, showStereoGuides, showZoom, zoomLevel, startFrame, endFrame, showOverlapPreview])
+  }, [hasNativeBrowse, inputDir, cropTop, trackHeight, cropLeft, cropRight, rotate, negative, dminValue, dminHeadroom, binaryMask, binaryLb, binaryUb, integrate, fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, lockedFromFrame, flatField, audioOffset, keepTail, soundtrackColor, reverse, stereo, channelOrder, showStereoGuides, showZoom, zoomLevel, viewBrightness, startFrame, endFrame, showOverlapPreview])
 
   // Shared by handleImportSettingsFile (settings-only import) and
   // handleLoadProjectFile (.o2d project load) so both apply the same
@@ -699,13 +779,16 @@ function App() {
     setOverlapMode(saved.overlapMode === 'locked' ? 'locked' : 'auto')
     setLockedOffset(Number(saved.lockedOffset ?? 0))
     setLockedFromFrame(typeof saved.lockedFromFrame === 'number' ? saved.lockedFromFrame : null)
+    setFlatField(Boolean(saved.flatField ?? true))
     setAudioOffset(Number(saved.audioOffset ?? 21))
+    setKeepTail(Boolean(saved.keepTail ?? false))
     setSoundtrackColor(saved.soundtrackColor ?? 'B&W')
     setReverse(Boolean(saved.reverse ?? false))
     setStereo(Boolean(saved.stereo ?? true))
     setChannelOrder(saved.channelOrder === 'RL' ? 'RL' : 'LR')
     setShowStereoGuides(Boolean(saved.showStereoGuides ?? true))
     setShowZoom(Boolean(saved.showZoom ?? true))
+    setViewBrightness(Number(saved.viewBrightness ?? 1))
     setZoomLevel(Number(saved.zoomLevel ?? 6))
     setStartFrame(Math.max(0, Math.min(Number(saved.startFrame ?? 0), maxFrame)))
     setEndFrame(Math.max(0, Math.min(Number(saved.endFrame ?? maxFrame), maxFrame)))
@@ -988,7 +1071,7 @@ function App() {
           binary_lb: binaryLb,
           binary_ub: binaryUb,
           integrate,
-          fps, sample_rate: sampleRate, bit_depth: bitDepth, hpf, lpf, overlap, overlap_mode: overlapMode, locked_offset: lockedOffset, audio_offset: audioOffset, reverse,
+          fps, sample_rate: sampleRate, bit_depth: bitDepth, hpf, lpf, overlap, overlap_mode: overlapMode, locked_offset: lockedOffset, flat_field: flatField, audio_offset: audioOffset, keep_tail: keepTail, reverse,
           soundtrack_color: soundtrackColor,
           stereo,
           channel_order: channelOrder,
@@ -1094,7 +1177,7 @@ function App() {
       setCancelRequested(false)
       setExtractProgress(null)
     }
-  }, [hasNativeBrowse, cropTop, trackHeight, cropLeft, cropRight, rotate, negative, dminValue, dminHeadroom, binaryMask, binaryLb, binaryUb, integrate, fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, audioOffset, soundtrackColor, reverse, stereo, channelOrder, startFrame, endFrame, numFrames])
+  }, [hasNativeBrowse, cropTop, trackHeight, cropLeft, cropRight, rotate, negative, dminValue, dminHeadroom, binaryMask, binaryLb, binaryUb, integrate, fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, flatField, audioOffset, keepTail, soundtrackColor, reverse, stereo, channelOrder, startFrame, endFrame, numFrames])
 
   const handleCancelExtract = useCallback(async () => {
     setCancelRequested(true)
@@ -1144,7 +1227,7 @@ function App() {
           binary_lb: binaryLb,
           binary_ub: binaryUb,
           integrate,
-          fps, sample_rate: sampleRate, bit_depth: bitDepth, hpf, lpf, overlap, overlap_mode: overlapMode, locked_offset: lockedOffset, audio_offset: audioOffset, reverse,
+          fps, sample_rate: sampleRate, bit_depth: bitDepth, hpf, lpf, overlap, overlap_mode: overlapMode, locked_offset: lockedOffset, flat_field: flatField, audio_offset: audioOffset, keep_tail: keepTail, reverse,
           soundtrack_color: soundtrackColor,
           stereo,
           channel_order: channelOrder,
@@ -1262,7 +1345,7 @@ function App() {
       setCancelRequested(false)
       setExportVideoProgress(null)
     }
-  }, [hasNativeBrowse, cropTop, trackHeight, cropLeft, cropRight, rotate, negative, dminValue, dminHeadroom, binaryMask, binaryLb, binaryUb, integrate, fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, audioOffset, soundtrackColor, reverse, stereo, channelOrder, startFrame, endFrame, numFrames])
+  }, [hasNativeBrowse, cropTop, trackHeight, cropLeft, cropRight, rotate, negative, dminValue, dminHeadroom, binaryMask, binaryLb, binaryUb, integrate, fps, sampleRate, bitDepth, hpf, lpf, overlap, overlapMode, lockedOffset, flatField, audioOffset, keepTail, soundtrackColor, reverse, stereo, channelOrder, startFrame, endFrame, numFrames])
 
   const handleCancelExportVideo = useCallback(async () => {
     setCancelRequested(true)
@@ -1409,6 +1492,75 @@ function App() {
                     </button>
                   </div>
                 </div>
+                <div className="pitch-actions">
+                <button
+                  type="button"
+                  className="btn-secondary btn-small"
+                  onClick={measurePitch}
+                  disabled={pitchLoading || !loaded}
+                  title="Measures how far the film moves between consecutive frames, and checks that the track height covers it (no missing samples at joins) and that Reverse makes the joins continuous."
+                >
+                  {pitchLoading ? 'Measuring…' : 'Measure Frame Pitch'}
+                </button>
+                {pitchAdvice && pitchAdvice.missing > 0 && pitchAdvice.fits && (
+                  <button
+                    type="button"
+                    className="btn-warn btn-small"
+                    title={`Sets Track Height to ${pitchAdvice.suggestedHeight} (pitch plus ~10% overlap) and widens Overlap/Jitter enough to find the overlap.`}
+                    onClick={() => {
+                      setTrackHeight(pitchAdvice.suggestedHeight)
+                      const over = pitchAdvice.suggestedHeight - pitchAdvice.pitch
+                      setOverlap(Math.min(0.5, Math.max(overlap, Math.ceil(((over + Math.max(4, 0.02 * pitchAdvice.suggestedHeight)) / pitchAdvice.suggestedHeight) * 100) / 100)))
+                    }}
+                  >
+                    Fix Frame Height
+                  </button>
+                )}
+                </div>
+                {(pitchError || pitchReport) && (
+                  <div className="pitch-report">
+                    {pitchError && <p className="pitch-warn">Measurement failed: {pitchError}</p>}
+                    {pitchReport && !pitchAdvice && (
+                      <p className="pitch-warn" title={`${pitchReport.pairs_tried} frame pairs tried, none matched confidently.`}>
+                        Couldn't measure — try a range with sound.
+                      </p>
+                    )}
+                    {pitchAdvice && (
+                      <>
+                        {pitchAdvice.missing > 0 ? (
+                          <p className="pitch-warn" title={`Frame pitch ${pitchAdvice.pitch.toFixed(1)} rows (${pitchReport.pairs_used}/${pitchReport.pairs_tried} pairs). Samples are missing at every frame join, and overlap can't fill a gap.`}>
+                            Height {trackHeight} is {pitchAdvice.missing.toFixed(1)} rows short of pitch {pitchAdvice.pitch.toFixed(1)}.
+                            {!pitchAdvice.fits && (
+                              <> Move Top up to fit {Math.ceil(pitchAdvice.pitch)}+ rows.</>
+                            )}
+                          </p>
+                        ) : (
+                          <p className="pitch-ok" title={`Frame pitch ${pitchAdvice.pitch.toFixed(1)} rows (${pitchReport.pairs_used}/${pitchReport.pairs_tried} pairs).`}>
+                            Height OK — pitch {pitchAdvice.pitch.toFixed(1)}, overlap ≈ {Math.round(pitchAdvice.overlapRows)}.
+                          </p>
+                        )}
+                        {!pitchAdvice.missing && overlap < pitchAdvice.suggestedOverlap && (
+                          <p className="pitch-warn">
+                            Overlap/Jitter too small.
+                            <button type="button" className="btn-secondary btn-small" onClick={() => setOverlap(pitchAdvice.suggestedOverlap)}>
+                              Set {pitchAdvice.suggestedOverlap.toFixed(2)}
+                            </button>
+                          </p>
+                        )}
+                        {pitchAdvice.reverseOk ? (
+                          <p className="pitch-ok">Reverse {reverse ? 'on' : 'off'} — joins line up.</p>
+                        ) : (
+                          <p
+                            className="pitch-warn"
+                            title="Or rotate 180° and keep the current Reverse setting. That plays the other time direction, so pick whichever sounds forwards."
+                          >
+                            Frame order appears to be reversed, toggle Reverse Frame Order {pitchAdvice.wantReverse ? 'on' : 'off'}.
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
                 {overlapMode === 'locked' && (
                   lockedOffset > 0 ? (
                     <p className="hint">
@@ -1454,6 +1606,15 @@ function App() {
               <h3>Image Corrections</h3>
               <div className="control-group">
                 <div className="checkbox-row">
+                  <input type="checkbox" id="flat-field" checked={flatField} onChange={e => setFlatField(e.target.checked)} />
+                  <label
+                    htmlFor="flat-field"
+                    title="Flat-field correction: subtracts the brightness pattern every frame shares (uneven scan illumination / lens falloff) before stitching. Without it, the end of one frame's brightness ramp butts against the start of the next at every join, heard as a pop or buzz. Needs at least 24 frames in the range."
+                  >
+                    Fix Uneven Illumination
+                  </label>
+                </div>
+                <div className="checkbox-row">
                   <input type="checkbox" id="neg" checked={negative} onChange={e => setNegative(e.target.checked)} />
                   <label htmlFor="neg">Negative inversion</label>
                 </div>
@@ -1465,6 +1626,15 @@ function App() {
                   <p className="hint">Click inside the crop region to sample DMIN.</p>
                 )}
                 <SliderInput label="Dmin Headroom" value={dminHeadroom} onChange={setDminHeadroom} min={0} max={0.5} step={0.01} />
+                <SliderInput
+                  label="View Brightness"
+                  value={viewBrightness}
+                  onChange={setViewBrightness}
+                  min={1}
+                  max={5}
+                  step={0.1}
+                  title="Brightens the frame preview only, to help find frame lines on dark scans. Doesn't affect extraction."
+                />
                 {!integrate && (
                   <>
                     <div className="checkbox-row">
@@ -1498,6 +1668,15 @@ function App() {
                 <SliderInput label="HPF (Hz)" value={hpf} onChange={setHpf} min={0} max={500} step={1} />
                 <SliderInput label="LPF (Hz)" value={lpf} onChange={setLpf} min={1000} max={24000} step={100} />
                 <NumberInput label="Audio Offset (frames)" value={audioOffset} onChange={setAudioOffset} min={-500} max={500} />
+                <div className="checkbox-row">
+                  <input type="checkbox" id="keep-tail" checked={keepTail} onChange={e => setKeepTail(e.target.checked)} />
+                  <label
+                    htmlFor="keep-tail"
+                    title="Off (default): the WAV is exactly as long as the selected picture range, with silence where the audio offset has no soundtrack to read. On: the WAV runs Audio Offset frames past the last picture frame to keep the real soundtrack printed there, so it ends up longer than the video."
+                  >
+                    Keep audio past last frame
+                  </label>
+                </div>
                 <div className="control-row">
                   <label>Soundtrack Color</label>
                   <select value={soundtrackColor} onChange={e => setSoundtrackColor(e.target.value)}>
@@ -1621,7 +1800,7 @@ function App() {
                 onMouseLeave={handlePreviewMouseLeave}
                 style={{ cursor: pickingDmin ? 'crosshair' : undefined }}
               >
-                <img ref={imgRef} src={rawSrc} alt={`Frame ${frameIndex}`} className="base-image" />
+                <img ref={imgRef} src={rawSrc} alt={`Frame ${frameIndex}`} className="base-image" style={rawViewStyle} />
                 {/* Corrected image clipped to crop region */}
                 {correctedSrc && <img
                   src={correctedSrc} alt="" className="corrected-image"
@@ -1707,7 +1886,7 @@ function App() {
                           transform: `translate(${zoomTranslateX}px, ${zoomTranslateY}px) scale(${zoomLevel})`,
                         }}
                       >
-                        <img src={rawSrc} alt="" className="zoom-image" />
+                        <img src={rawSrc} alt="" className="zoom-image" style={rawViewStyle} />
                         {correctedSrc && (
                           <img
                             src={correctedSrc}
@@ -2182,9 +2361,9 @@ function OverlapWaveformChart({ label, data, offset, maxOverlap, locked }) {
 
 // --- Reusable control components ---
 
-function SliderInput({ label, value, onChange, min, max, step }) {
+function SliderInput({ label, value, onChange, min, max, step, title }) {
   return (
-    <div className="control-row">
+    <div className="control-row" title={title}>
       <label>{label}</label>
       <input type="range" min={min} max={max} step={step} value={value}
         onChange={e => onChange(Number(e.target.value))} />

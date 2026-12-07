@@ -139,3 +139,6 @@ See [LICENSE](LICENSE) for the full text.
 * Will Dirkschka
 * Ben Peters
 * Thomas Piccicone (35mm Scan Examples)
+
+### AI Disclosure
+AI tools have been used to assist in implementation. There is no Generative AI/ML in the application.
